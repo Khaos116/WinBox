@@ -1,0 +1,9 @@
+[
+  { "name": "自动获取 (DHCP)", "primary": "", "secondary": "" },
+  { "name": "阿里 DNS", "primary": "223.5.5.5", "secondary": "223.6.6.6" },
+  { "name": "腾讯 DNSPod", "primary": "119.29.29.29", "secondary": "182.254.116.116" },
+  { "name": "Cloudflare", "primary": "1.1.1.1", "secondary": "1.0.0.1" },
+  { "name": "Google", "primary": "8.8.8.8", "secondary": "8.8.4.4" },
+  { "name": "114 DNS", "primary": "114.114.114.114", "secondary": "114.114.115.115" },
+  { "name": "Quad9", "primary": "9.9.9.9", "secondary": "149.112.112.112" }
+]

@@ -5,7 +5,7 @@ edition = "2021"
 description = "极简 Windows 系统小工具箱"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tray-icon = "0.28"

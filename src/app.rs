@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2,
     ViewportBuilder, ViewportCommand, ViewportId,
@@ -13,6 +13,7 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::archive;
+use crate::birthday::{self, BirthdayEntry};
 use crate::cal_flyout;
 use crate::crypto::{self, CoinConfig, CryptoShared};
 use crate::dns::{self, Adapter, DnsEntry};
@@ -27,6 +28,7 @@ use crate::taskbar_hook;
 use crate::taskbar_mon;
 use crate::topmost::{self, WindowEntry};
 use crate::tray::{self, Tray};
+use crate::webdav::{self, WebDavConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -117,6 +119,9 @@ struct WinBoxConfig {
     launcher_size: [f32; 2],
     launcher_icon_size: f32,
     launcher_dock: DockEdge,
+    birthdays: Vec<BirthdayEntry>,
+    last_birthday_reminded_date: String,
+    webdav: WebDavConfig,
 }
 
 impl Default for WinBoxConfig {
@@ -166,6 +171,9 @@ impl Default for WinBoxConfig {
             launcher_size: [360.0, 260.0],
             launcher_icon_size: 44.0,
             launcher_dock: DockEdge::None,
+            birthdays: Vec::new(),
+            last_birthday_reminded_date: String::new(),
+            webdav: WebDavConfig::default(),
         }
     }
 }
@@ -247,6 +255,12 @@ enum PendingDialog {
     PickSaveZip,
     PickLauncherFile,
     PickLauncherFolder,
+}
+
+enum WebDavTaskResult {
+    Test(Result<String, String>),
+    Upload(Result<Vec<LauncherItemCfg>, String>),
+    Download(Result<String, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -352,6 +366,16 @@ pub struct App {
     cal_flyout_height: f32,
     cal_hook_enabled: bool,
     clock_hook_enabled: bool,
+    birthdays: Vec<BirthdayEntry>,
+    bday_name_input: String,
+    bday_is_lunar: bool,
+    bday_month: u8,
+    bday_day: u8,
+    last_birthday_reminded_date: String,
+    webdav: WebDavConfig,
+    webdav_force_overwrite: bool,
+    webdav_busy: bool,
+    webdav_rx: Option<std::sync::mpsc::Receiver<WebDavTaskResult>>,
 
     ctx_flags: Vec<bool>,
     classic_menu: bool,
@@ -499,6 +523,16 @@ impl App {
             cal_flyout_height: 506.0,
             cal_hook_enabled: true,
             clock_hook_enabled: true,
+            birthdays: Vec::new(),
+            bday_name_input: String::new(),
+            bday_is_lunar: false,
+            bday_month: 1,
+            bday_day: 1,
+            last_birthday_reminded_date: String::new(),
+            webdav: WebDavConfig::default(),
+            webdav_force_overwrite: false,
+            webdav_busy: false,
+            webdav_rx: None,
             ctx_flags,
             classic_menu: crate::ctxmenu::classic_menu_enabled(),
             zip_menu: crate::ctxmenu::zip_menu_enabled(),
@@ -660,7 +694,69 @@ impl App {
             launcher_size: [self.launcher_size.x, self.launcher_size.y],
             launcher_icon_size: self.launcher_icon_size,
             launcher_dock: self.launcher_dock,
+            birthdays: self.birthdays.clone(),
+            last_birthday_reminded_date: self.last_birthday_reminded_date.clone(),
+            webdav: self.webdav.clone(),
         }
+    }
+
+    /// 仅合并 WebDAV 需要同步的字段（内存开关/配色、日历与生日、数字货币、快速启动），
+    /// 保留本地截屏贴图热键、窗口位置、主题与 WebDAV 凭据；`force_overwrite` 为 false 时快速启动按路径去重合并，为 true 时强制覆盖。
+    fn merge_webdav_config(&self, pulled: WinBoxConfig, force_overwrite: bool) -> WinBoxConfig {
+        let mut merged = self.to_config();
+
+        // 1. 内存开关与监控配色
+        merged.auto_clean = pulled.auto_clean;
+        merged.auto_threshold = pulled.auto_threshold;
+        merged.float_mem_visible = pulled.float_mem_visible;
+        merged.taskbar_mon_visible = pulled.taskbar_mon_visible;
+        merged.float_mem_color = pulled.float_mem_color;
+        merged.float_mem_fill_color = pulled.float_mem_fill_color;
+        merged.float_cpu_color = pulled.float_cpu_color;
+        merged.float_net_color = pulled.float_net_color;
+        merged.float_mem_text_color = pulled.float_mem_text_color;
+        merged.float_cpu_text_color = pulled.float_cpu_text_color;
+        merged.float_up_text_color = pulled.float_up_text_color;
+        merged.float_dn_text_color = pulled.float_dn_text_color;
+        merged.tb_mem_color = pulled.tb_mem_color;
+        merged.tb_cpu_color = pulled.tb_cpu_color;
+        merged.tb_up_color = pulled.tb_up_color;
+        merged.tb_dn_color = pulled.tb_dn_color;
+
+        // 2. 日历配置与生日信息
+        merged.cal_hook_enabled = pulled.cal_hook_enabled;
+        merged.clock_hook_enabled = pulled.clock_hook_enabled;
+        merged.birthdays = pulled.birthdays;
+
+        // 3. 数字货币
+        merged.crypto_enabled = pulled.crypto_enabled;
+        merged.crypto_interval_secs = pulled.crypto_interval_secs;
+        merged.crypto_coins = pulled.crypto_coins;
+        merged.crypto_level = pulled.crypto_level;
+        merged.crypto_passthrough = pulled.crypto_passthrough;
+        merged.crypto_draggable = pulled.crypto_draggable;
+        merged.crypto_keep_in_screen = pulled.crypto_keep_in_screen;
+        merged.crypto_bg_alpha = pulled.crypto_bg_alpha;
+        merged.crypto_scale = pulled.crypto_scale;
+        merged.crypto_sym_color = pulled.crypto_sym_color;
+        merged.crypto_range_color = pulled.crypto_range_color;
+        merged.crypto_up_color = pulled.crypto_up_color;
+        merged.crypto_dn_color = pulled.crypto_dn_color;
+
+        // 4. 快速启动（配置 + 按路径去重合并条目）
+        merged.launcher_enabled = pulled.launcher_enabled;
+        merged.launcher_auto_hide = pulled.launcher_auto_hide;
+        merged.launcher_size = pulled.launcher_size;
+        merged.launcher_icon_size = pulled.launcher_icon_size;
+        merged.launcher_dock = pulled.launcher_dock;
+
+        if force_overwrite {
+            merged.launcher_items = pulled.launcher_items;
+        } else {
+            merge_launcher_items(&mut merged.launcher_items, pulled.launcher_items);
+        }
+
+        merged
     }
 
     fn apply_config(&mut self, cfg: WinBoxConfig, ctx: &egui::Context) {
@@ -743,6 +839,9 @@ impl App {
         );
         self.launcher_icon_size = cfg.launcher_icon_size.clamp(28.0, 72.0);
         self.launcher_dock = cfg.launcher_dock;
+        self.birthdays = cfg.birthdays;
+        self.last_birthday_reminded_date = cfg.last_birthday_reminded_date;
+        self.webdav = cfg.webdav;
         self.launcher_expanded = self.launcher_dock == DockEdge::None;
         self.launcher_items.clear();
         for it in cfg.launcher_items {
@@ -846,7 +945,10 @@ impl App {
     }
 
     fn toggle_cal_flyout(&mut self) {
-        cal_flyout::toggle(Arc::new(self.holidays.clone()));
+        cal_flyout::toggle(
+            Arc::new(self.holidays.clone()),
+            Arc::new(self.birthdays.clone()),
+        );
     }
 
     fn clean_memory(&mut self, deep: bool) {
@@ -959,6 +1061,7 @@ impl App {
                     self.taskbar_mon_visible = false;
                     self.cal_flyout_open = false;
                     cal_flyout::close();
+                    birthday::close_reminder_popup();
                     self.launcher_enabled = false;
                     launcher_win::close();
                     self.snip_session = None;
@@ -1230,7 +1333,12 @@ impl App {
             }
         });
         ui.separator();
-        self.ui_calendar_body(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("cal_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.ui_calendar_body(ui);
+            });
     }
 
     fn ui_calendar_body(&mut self, ui: &mut egui::Ui) {
@@ -1273,6 +1381,8 @@ impl App {
 
         ui.separator();
         self.day_detail(ui);
+        ui.separator();
+        self.ui_birthday_section(ui);
     }
 
     fn day_cell(&mut self, ui: &mut egui::Ui, d: NaiveDate, today: NaiveDate) {
@@ -1287,7 +1397,12 @@ impl App {
             })
             .unwrap_or_default();
 
-        let mut day_text = RichText::new(d.day().to_string());
+        let has_bday = !birthday::birthdays_on_date(&self.birthdays, d).is_empty();
+        let mut day_text = RichText::new(if has_bday {
+            format!("{}🎂", d.day())
+        } else {
+            d.day().to_string()
+        });
         if !in_month {
             day_text = day_text.weak();
         } else if d.weekday().num_days_from_monday() >= 5 || mark == DayMark::Off {
@@ -1355,6 +1470,14 @@ impl App {
             DayMark::Work => parts.push("调休上班".into()),
             DayMark::None => {}
         }
+        let bdays = birthday::birthdays_on_date(&self.birthdays, d);
+        if !bdays.is_empty() {
+            let names: Vec<String> = bdays
+                .iter()
+                .map(|b| format!("{}({})", b.name, if b.is_lunar { "农历" } else { "公历" }))
+                .collect();
+            parts.push(format!("🎂 {}", names.join("、")));
+        }
         ui.label(parts.join("　·　"));
         if !self.holidays.from_file {
             ui.label(
@@ -1362,6 +1485,147 @@ impl App {
                     .small()
                     .weak(),
             );
+        }
+    }
+
+    fn ui_birthday_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("生日配置与提醒");
+        ui.label(
+            RichText::new("生日前 7 天至当天，每天 10:00 右下角弹窗提醒，并在任务栏日历中展示。")
+                .small()
+                .weak(),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("姓名/昵称:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bday_name_input)
+                    .hint_text("输入姓名或昵称")
+                    .desired_width(110.0),
+            );
+            if ui
+                .selectable_value(&mut self.bday_is_lunar, false, "公历")
+                .changed()
+            {
+                let max_d = solar_days_in_month(self.bday_month);
+                self.bday_day = self.bday_day.clamp(1, max_d);
+            }
+            if ui
+                .selectable_value(&mut self.bday_is_lunar, true, "农历")
+                .changed()
+            {
+                self.bday_day = self.bday_day.clamp(1, 30);
+            }
+
+            let m_label = if self.bday_is_lunar {
+                birthday::LUNAR_MONTHS
+                    .get((self.bday_month.saturating_sub(1)) as usize)
+                    .copied()
+                    .unwrap_or("正月")
+                    .to_string()
+            } else {
+                format!("{}月", self.bday_month)
+            };
+            egui::ComboBox::from_id_salt("bday_month_cb")
+                .selected_text(m_label)
+                .width(68.0)
+                .show_ui(ui, |ui| {
+                    for m in 1..=12u8 {
+                        let txt = if self.bday_is_lunar {
+                            birthday::LUNAR_MONTHS[(m - 1) as usize].to_string()
+                        } else {
+                            format!("{m}月")
+                        };
+                        if ui.selectable_value(&mut self.bday_month, m, txt).clicked()
+                            && !self.bday_is_lunar
+                        {
+                            let max_d = solar_days_in_month(self.bday_month);
+                            self.bday_day = self.bday_day.clamp(1, max_d);
+                        }
+                    }
+                });
+
+            let max_day = if self.bday_is_lunar {
+                30
+            } else {
+                solar_days_in_month(self.bday_month)
+            };
+            self.bday_day = self.bday_day.clamp(1, max_day);
+            let d_label = if self.bday_is_lunar {
+                birthday::LUNAR_DAYS
+                    .get((self.bday_day.saturating_sub(1)) as usize)
+                    .copied()
+                    .unwrap_or("初一")
+                    .to_string()
+            } else {
+                format!("{}日", self.bday_day)
+            };
+            egui::ComboBox::from_id_salt("bday_day_cb")
+                .selected_text(d_label)
+                .width(68.0)
+                .show_ui(ui, |ui| {
+                    for day in 1..=max_day {
+                        let txt = if self.bday_is_lunar {
+                            birthday::LUNAR_DAYS[(day - 1) as usize].to_string()
+                        } else {
+                            format!("{day}日")
+                        };
+                        ui.selectable_value(&mut self.bday_day, day, txt);
+                    }
+                });
+
+            if ui.button("添加生日").clicked() {
+                let name = self.bday_name_input.trim().to_string();
+                if name.is_empty() {
+                    self.status = "请输入姓名或昵称".into();
+                } else {
+                    self.birthdays.push(BirthdayEntry {
+                        name: name.clone(),
+                        is_lunar: self.bday_is_lunar,
+                        month: self.bday_month,
+                        day: self.bday_day,
+                    });
+                    self.bday_name_input.clear();
+                    self.status = format!("已添加 {name} 的生日");
+                }
+            }
+            if ui.button("测试提醒弹窗").clicked() {
+                let today = Local::now().date_naive();
+                let up = birthday::upcoming_birthdays(&self.birthdays, today);
+                if up.is_empty() {
+                    self.status = "未来 7 天内暂无生日，无可提醒内容".into();
+                } else {
+                    birthday::show_reminder_popup(up);
+                }
+            }
+        });
+
+        if !self.birthdays.is_empty() {
+            ui.add_space(4.0);
+            let mut remove_idx: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("bday_list_scroll")
+                .max_height(140.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (idx, b) in self.birthdays.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "🎂 {}　·　{}",
+                                b.name,
+                                birthday::format_birthday_date(b)
+                            ));
+                            if ui.small_button("删除").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                });
+            if let Some(idx) = remove_idx {
+                self.birthdays.remove(idx);
+                self.status = "已删除生日记录".into();
+            }
         }
     }
 
@@ -1633,6 +1897,8 @@ impl App {
 
         ui.heading("常规设置");
         ui.add_space(6.0);
+        ui.checkbox(&mut self.webdav_force_overwrite, "是否强制覆盖（勾选后上传/拉取将直接覆盖快速启动，不进行合并）");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("界面主题：");
             if ui
@@ -1676,6 +1942,7 @@ impl App {
                     self.taskbar_mon_visible = false;
                     self.cal_flyout_open = false;
                     cal_flyout::close();
+                    birthday::close_reminder_popup();
                     self.launcher_enabled = false;
                     launcher_win::close();
                     self.snip_session = None;
@@ -1732,6 +1999,118 @@ impl App {
             }
             if ui.small_button("打开目录").clicked() {
                 sysutil::open_folder(&cfg_dir);
+            }
+        });
+
+        ui.separator();
+        ui.heading("WebDAV 配置同步");
+        ui.label(
+            RichText::new("仅同步内存配置、日历与生日、数字货币及快速启动（上传与拉取时快速启动均自动按路径合并，不直接覆盖；不同步右键菜单、DNS 与截屏贴图）。")
+                .weak(),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("webdav_cfg_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("服务器地址：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.webdav.url)
+                        .hint_text("https://dav.example.com/dav/winbox/config.json")
+                        .desired_width(340.0),
+                );
+                ui.end_row();
+                ui.label("用户名：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.webdav.username).desired_width(220.0),
+                );
+                ui.end_row();
+                ui.label("密码：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.webdav.password)
+                        .password(true)
+                        .desired_width(220.0),
+                );
+                ui.end_row();
+            });
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.webdav_force_overwrite, "是否强制覆盖（勾选后上传/拉取将直接覆盖快速启动，不进行合并）");
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.webdav_busy, egui::Button::new("测试连接"))
+                .clicked()
+            {
+                let cfg = self.webdav.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.webdav_busy = true;
+                self.webdav_rx = Some(rx);
+                self.status = "正在测试 WebDAV 连接...".into();
+                std::thread::spawn(move || {
+                    let res = webdav::test_connection(&cfg);
+                    let _ = tx.send(WebDavTaskResult::Test(res));
+                    ctx.request_repaint();
+                });
+            }
+            if ui
+                .add_enabled(!self.webdav_busy, egui::Button::new("同步配置覆盖网络"))
+                .clicked()
+            {
+                let mut local_cfg = self.to_config();
+                let cfg = self.webdav.clone();
+                let force = self.webdav_force_overwrite;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.webdav_busy = true;
+                self.webdav_rx = Some(rx);
+                self.status = if force {
+                    "正在强制上传配置覆盖 WebDAV...".into()
+                } else {
+                    "正在合并快速启动并上传配置到 WebDAV...".into()
+                };
+                std::thread::spawn(move || {
+                    let res = (|| -> Result<Vec<LauncherItemCfg>, String> {
+                        if !force {
+                            match webdav::download_config(&cfg) {
+                                Ok(remote_json) => {
+                                    if let Ok(remote_cfg) =
+                                        serde_json::from_str::<WinBoxConfig>(&remote_json)
+                                    {
+                                        merge_launcher_items(
+                                            &mut local_cfg.launcher_items,
+                                            remote_cfg.launcher_items,
+                                        );
+                                    }
+                                }
+                                Err(e) if e.contains("404") => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        let json = serde_json::to_string_pretty(&local_cfg)
+                            .map_err(|e| format!("序列化配置失败：{e}"))?;
+                        webdav::upload_config(&cfg, &json)?;
+                        Ok(local_cfg.launcher_items)
+                    })();
+                    let _ = tx.send(WebDavTaskResult::Upload(res));
+                    ctx.request_repaint();
+                });
+            }
+            if ui
+                .add_enabled(!self.webdav_busy, egui::Button::new("拉取配置覆盖本地"))
+                .clicked()
+            {
+                let cfg = self.webdav.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.webdav_busy = true;
+                self.webdav_rx = Some(rx);
+                self.status = "正在从 WebDAV 拉取配置...".into();
+                std::thread::spawn(move || {
+                    let res = webdav::download_config(&cfg);
+                    let _ = tx.send(WebDavTaskResult::Download(res));
+                    ctx.request_repaint();
+                });
             }
         });
     }
@@ -1926,6 +2305,72 @@ impl eframe::App for App {
                 self.last_auto_clean = Instant::now();
                 self.clean_memory(self.elevated);
             }
+
+            let now_dt = Local::now();
+            let today_str = now_dt.date_naive().format("%Y-%m-%d").to_string();
+            if now_dt.hour() >= 10 && self.last_birthday_reminded_date != today_str {
+                let up = birthday::upcoming_birthdays(&self.birthdays, now_dt.date_naive());
+                if !up.is_empty() {
+                    self.last_birthday_reminded_date = today_str;
+                    birthday::show_reminder_popup(up);
+                }
+            }
+        }
+
+        if let Some(rx) = &self.webdav_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.webdav_rx = None;
+                self.webdav_busy = false;
+                match res {
+                    WebDavTaskResult::Test(Ok(msg)) => {
+                        self.status = msg;
+                    }
+                    WebDavTaskResult::Test(Err(e)) => {
+                        self.status = format!("WebDAV 测试失败：{e}");
+                    }
+                    WebDavTaskResult::Upload(Ok(merged_items)) => {
+                        if !self.webdav_force_overwrite {
+                            self.launcher_items.clear();
+                            for it in merged_items {
+                                self.add_launcher_item(
+                                    std::path::PathBuf::from(it.path),
+                                    Some(it.name),
+                                );
+                            }
+                            self.save_default_config();
+                        }
+                        self.status = if self.webdav_force_overwrite {
+                            "WebDAV 强制覆盖网络配置成功".into()
+                        } else {
+                            "WebDAV 合并快速启动并同步覆盖网络成功".into()
+                        };
+                    }
+                    WebDavTaskResult::Upload(Err(e)) => {
+                        self.status = format!("WebDAV 上传失败：{e}");
+                    }
+                    WebDavTaskResult::Download(Ok(json)) => {
+                        match serde_json::from_str::<WinBoxConfig>(&json) {
+                            Ok(pulled) => {
+                                let force = self.webdav_force_overwrite;
+                                let merged = self.merge_webdav_config(pulled, force);
+                                self.apply_config(merged, ctx);
+                                self.save_default_config();
+                                self.status = if force {
+                                    "WebDAV 强制拉取覆盖本地配置成功".into()
+                                } else {
+                                    "WebDAV 拉取并合并配置成功".into()
+                                };
+                            }
+                            Err(e) => {
+                                self.status = format!("远端配置解析失败：{e}");
+                            }
+                        }
+                    }
+                    WebDavTaskResult::Download(Err(e)) => {
+                        self.status = format!("WebDAV 拉取失败：{e}");
+                    }
+                }
+            }
         }
 
         // 关闭窗口时缩回托盘而不是退出（除非主动点击退出或提权重启）。
@@ -1952,7 +2397,10 @@ impl eframe::App for App {
         if !self.pins.is_empty() {
             self.show_pin_viewports(ctx);
         }
-        if self.snip_session.is_some() {
+        if !self.snip_session.is_some() {
+            taskbar_mon::set_snip_active(false);
+        } else {
+            taskbar_mon::set_snip_active(true);
             self.show_snip_viewport(ctx);
         }
         self.sync_config_if_changed();
@@ -3019,6 +3467,8 @@ impl App {
         });
 
         ui.add_space(6.0);
+        ui.checkbox(&mut self.webdav_force_overwrite, "是否强制覆盖（勾选后上传/拉取将直接覆盖快速启动，不进行合并）");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("密码（可选）：");
             ui.add(
@@ -3259,6 +3709,8 @@ impl App {
         });
 
         ui.add_space(6.0);
+        ui.checkbox(&mut self.webdav_force_overwrite, "是否强制覆盖（勾选后上传/拉取将直接覆盖快速启动，不进行合并）");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let busy = self.pending_dialog.is_some();
             if ui
@@ -3424,6 +3876,13 @@ impl App {
                                     remove_id = Some(it.id);
                                 }
                                 ui.label(RichText::new(&it.name).strong());
+                                if !it.path.exists() {
+                                    ui.label(
+                                        RichText::new("(未找到，快速启动中已隐藏)")
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(it.path.to_string_lossy().as_ref())
@@ -3479,12 +3938,16 @@ impl App {
         (self.launcher_size.x.to_bits(), self.launcher_size.y.to_bits()).hash(&mut h);
         self.launcher_icon_size.to_bits().hash(&mut h);
         for it in &mut self.launcher_items {
-            if !it.icon_loaded {
+            let exists = it.path.exists();
+            if exists && !it.icon_loaded {
                 it.icon_loaded = true;
                 it.icon_rgba = launcher::extract_icon_rgba(&it.path);
             }
-            it.id.hash(&mut h);
-            it.name.hash(&mut h);
+            exists.hash(&mut h);
+            if exists {
+                it.id.hash(&mut h);
+                it.name.hash(&mut h);
+            }
         }
         let sig = h.finish().max(1);
         if sig == self.launcher_sig {
@@ -3501,6 +3964,7 @@ impl App {
         let items = self
             .launcher_items
             .iter()
+            .filter(|it| it.path.exists())
             .map(|it| LauncherEntry {
                 id: it.id,
                 name: it.name.clone(),
@@ -4247,9 +4711,13 @@ impl App {
         let (left, top, right, bottom) = taskbar_hook::work_area_logical(ppp);
         let lw = (w as f32 / ppp).max(24.0);
         let lh = (h as f32 / ppp).max(24.0);
-        let max_w = (right - left) * 0.8;
-        let max_h = (bottom - top) * 0.8;
-        let scale = (max_w / lw).min(max_h / lh).min(1.0).max(0.2);
+        let scale = if pos.is_some() {
+            1.0
+        } else {
+            let max_w = (right - left) * 0.9;
+            let max_h = (bottom - top) * 0.9;
+            (max_w / lw).min(max_h / lh).min(1.0).max(0.2)
+        };
         let disp_w = lw * scale;
         let disp_h = lh * scale;
         let init_pos = pos.unwrap_or_else(|| {
@@ -4344,6 +4812,7 @@ impl App {
 
         let mut finish_action: Option<SnipAction> = None;
         let mut cancel_snip = false;
+        let mut copied_color: Option<String> = None;
 
         main_ctx.show_viewport_immediate(
             ViewportId::from_hash_of("winbox_snip"),
@@ -4352,9 +4821,13 @@ impl App {
                 let ctx = ui.ctx().clone();
                 if !sess.ready_to_show {
                     taskbar_hook::disable_window_transitions("WinBox 截屏");
+                    taskbar_mon::set_snip_active(true);
                     sess.ready_to_show = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                        egui::WindowLevel::AlwaysOnTop,
+                    ));
                     ctx.request_repaint();
                 } else if sess.opened_at.elapsed() < Duration::from_millis(80) {
                     taskbar_hook::disable_window_transitions("WinBox 截屏");
@@ -4362,6 +4835,13 @@ impl App {
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel_snip = true;
+                }
+                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+                    if sess.active_ann.is_some() {
+                        sess.active_ann = None;
+                    } else {
+                        sess.annotations.pop();
+                    }
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && sess.sel.is_some() {
                     finish_action = Some(SnipAction::Copy);
@@ -4542,7 +5022,7 @@ impl App {
                             painter.text(
                                 Pos2::new(full_rect.center().x, 28.0),
                                 egui::Align2::CENTER_CENTER,
-                                "按住鼠标左键框选截图区域 · Esc 或右键取消",
+                                "按住鼠标左键框选截图区域 · 按 C 复制颜色 · 方向键微调像素 · Esc 或右键取消",
                                 egui::FontId::proportional(14.0),
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 220),
                             );
@@ -4588,29 +5068,36 @@ impl App {
 
                         if sess.tool != AnnotTool::None {
                             if let (Some(sel), Some(p)) = (sess.sel, pointer_pos) {
-                                if resp.drag_started_by(egui::PointerButton::Primary)
-                                    && sel.contains(p)
-                                {
-                                    sess.active_ann = Some(match sess.tool {
-                                        AnnotTool::Rect => SnipAnnotation::Rect {
-                                            a: p,
-                                            b: p,
-                                            color: sess.ann_color,
-                                            stroke: 2.5,
-                                        },
-                                        AnnotTool::Arrow => SnipAnnotation::Arrow {
-                                            a: p,
-                                            b: p,
-                                            color: sess.ann_color,
-                                            stroke: 2.5,
-                                        },
-                                        AnnotTool::Brush => SnipAnnotation::Brush {
-                                            pts: vec![p],
-                                            color: sess.ann_color,
-                                            stroke: 3.0,
-                                        },
-                                        AnnotTool::None => unreachable!(),
-                                    });
+                                if resp.drag_started_by(egui::PointerButton::Primary) {
+                                    let start_p = ctx
+                                        .input(|i| i.pointer.press_origin())
+                                        .unwrap_or(p);
+                                    if sel.contains(start_p) {
+                                        let start_p = Pos2::new(
+                                            start_p.x.clamp(sel.min.x, sel.max.x),
+                                            start_p.y.clamp(sel.min.y, sel.max.y),
+                                        );
+                                        sess.active_ann = Some(match sess.tool {
+                                            AnnotTool::Rect => SnipAnnotation::Rect {
+                                                a: start_p,
+                                                b: p,
+                                                color: sess.ann_color,
+                                                stroke: 2.5,
+                                            },
+                                            AnnotTool::Arrow => SnipAnnotation::Arrow {
+                                                a: start_p,
+                                                b: p,
+                                                color: sess.ann_color,
+                                                stroke: 2.5,
+                                            },
+                                            AnnotTool::Brush => SnipAnnotation::Brush {
+                                                pts: vec![start_p, p],
+                                                color: sess.ann_color,
+                                                stroke: 3.0,
+                                            },
+                                            AnnotTool::None => unreachable!(),
+                                        });
+                                    }
                                 } else if primary_down
                                     && resp.dragged_by(egui::PointerButton::Primary)
                                 {
@@ -4721,22 +5208,190 @@ impl App {
                             }
                         }
 
+                        // Snipaste 风格取色器：鼠标移动时展示 5×5 像素放大镜与 #RRGGBB 颜色值，按 C 复制
+                        if sess.drag_mode.is_none() && sess.tool == AnnotTool::None {
+                            if let Some(hp) = hover_cursor_pos {
+                                let sw = sess.screen.width as i32;
+                                let sh = sess.screen.height as i32;
+                                if sw > 0 && sh > 0 {
+                                    let px = ((hp.x * ppp).floor() as i32).clamp(0, sw - 1);
+                                    let py = ((hp.y * ppp).floor() as i32).clamp(0, sh - 1);
+                                    let idx = (py as usize * sw as usize + px as usize) * 4;
+                                    let (cr, cg, cb) = (
+                                        sess.screen.rgba[idx],
+                                        sess.screen.rgba[idx + 1],
+                                        sess.screen.rgba[idx + 2],
+                                    );
+                                    let hex = format!("#{cr:02X}{cg:02X}{cb:02X}");
+
+                                    if ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::C))
+                                    {
+                                        copied_color = Some(hex.clone());
+                                    }
+                                    let (ndx, ndy) = ctx.input(|i| {
+                                        let mut dx = 0;
+                                        let mut dy = 0;
+                                        if i.key_pressed(egui::Key::ArrowLeft) {
+                                            dx -= 1;
+                                        }
+                                        if i.key_pressed(egui::Key::ArrowRight) {
+                                            dx += 1;
+                                        }
+                                        if i.key_pressed(egui::Key::ArrowUp) {
+                                            dy -= 1;
+                                        }
+                                        if i.key_pressed(egui::Key::ArrowDown) {
+                                            dy += 1;
+                                        }
+                                        (dx, dy)
+                                    });
+                                    if ndx != 0 || ndy != 0 {
+                                        snip::nudge_cursor(ndx, ndy);
+                                        ctx.request_repaint();
+                                    }
+
+                                    let (m_left, m_top, m_right, m_bottom) =
+                                        taskbar_hook::monitor_work_area_at_logical(
+                                            vp_pos.x + hp.x,
+                                            vp_pos.y + hp.y,
+                                            ppp,
+                                        );
+                                    let mon_min_x = (m_left - vp_pos.x).max(0.0);
+                                    let mon_min_y = (m_top - vp_pos.y).max(0.0);
+                                    let mon_max_x = (m_right - vp_pos.x).min(vp_size.x);
+                                    let mon_max_y = (m_bottom - vp_pos.y).min(vp_size.y);
+
+                                    let hud_w = 138.0_f32;
+                                    let hud_h = 44.0_f32;
+                                    let hx = if hp.x + 18.0 + hud_w <= mon_max_x - 6.0 {
+                                        hp.x + 18.0
+                                    } else {
+                                        (hp.x - 18.0 - hud_w).max(mon_min_x + 6.0)
+                                    };
+                                    let hy = if hp.y + 18.0 + hud_h <= mon_max_y - 6.0 {
+                                        hp.y + 18.0
+                                    } else {
+                                        (hp.y - 18.0 - hud_h).max(mon_min_y + 6.0)
+                                    };
+                                    let hud_rect =
+                                        Rect::from_min_size(Pos2::new(hx, hy), Vec2::new(hud_w, hud_h));
+                                    painter.rect_filled(
+                                        hud_rect,
+                                        5.0,
+                                        Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                                    );
+                                    painter.rect_stroke(
+                                        hud_rect,
+                                        5.0,
+                                        Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    // 5×5 像素放大镜（每格 6×6）
+                                    let grid_orig = Pos2::new(hx + 7.0, hy + 7.0);
+                                    let cell = 6.0_f32;
+                                    for dy in -2..=2i32 {
+                                        for dx in -2..=2i32 {
+                                            let sx = (px + dx).clamp(0, sw - 1) as usize;
+                                            let sy = (py + dy).clamp(0, sh - 1) as usize;
+                                            let si = (sy * sw as usize + sx) * 4;
+                                            let pc = Color32::from_rgb(
+                                                sess.screen.rgba[si],
+                                                sess.screen.rgba[si + 1],
+                                                sess.screen.rgba[si + 2],
+                                            );
+                                            let cr = Rect::from_min_size(
+                                                Pos2::new(
+                                                    grid_orig.x + (dx + 2) as f32 * cell,
+                                                    grid_orig.y + (dy + 2) as f32 * cell,
+                                                ),
+                                                Vec2::splat(cell),
+                                            );
+                                            painter.rect_filled(cr, 0.0, pc);
+                                        }
+                                    }
+                                    let center_cell = Rect::from_min_size(
+                                        Pos2::new(
+                                            grid_orig.x + 2.0 * cell,
+                                            grid_orig.y + 2.0 * cell,
+                                        ),
+                                        Vec2::splat(cell),
+                                    );
+                                    painter.rect_stroke(
+                                        center_cell,
+                                        0.0,
+                                        Stroke::new(1.2, Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                                        egui::StrokeKind::Outside,
+                                    );
+
+                                    painter.text(
+                                        Pos2::new(hx + 44.0, hy + 14.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        &hex,
+                                        egui::FontId::monospace(13.0),
+                                        Color32::WHITE,
+                                    );
+                                    painter.text(
+                                        Pos2::new(hx + 44.0, hy + 31.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        "按 C 复制",
+                                        egui::FontId::proportional(11.0),
+                                        Color32::from_rgb(0x94, 0xa3, 0xb8),
+                                    );
+                                }
+                            }
+                        }
+
                         // 选区浮动工具栏
                         if let Some(sel) = sess.sel {
                             if sess.drag_mode.is_none() && sel.width() >= 8.0 && sel.height() >= 8.0 {
-                                let bar_w = 430.0_f32;
-                                let bar_h = 34.0_f32;
-                                let bx = sel.max.x.min(vp_size.x - 8.0) - bar_w;
-                                let bx = bx.max(8.0);
-                                let by = if sel.max.y + bar_h + 10.0 <= vp_size.y {
+                                let bar_id = ui.make_persistent_id("winbox_snip_bar");
+                                let bar_size = ctx
+                                    .data(|d| d.get_temp::<Vec2>(bar_id))
+                                    .unwrap_or(Vec2::new(520.0, 34.0));
+                                let bar_w = bar_size.x;
+                                let bar_h = bar_size.y;
+
+                                let (m_left, m_top, m_right, m_bottom) =
+                                    taskbar_hook::monitor_work_area_at_logical(
+                                        vp_pos.x + sel.center().x,
+                                        vp_pos.y + sel.center().y,
+                                        ppp,
+                                    );
+                                let mon_min_x = (m_left - vp_pos.x).max(0.0);
+                                let mon_min_y = (m_top - vp_pos.y).max(0.0);
+                                let mon_max_x = (m_right - vp_pos.x).min(vp_size.x);
+                                let mon_max_y = (m_bottom - vp_pos.y).min(vp_size.y);
+
+                                let min_bx = mon_min_x + 8.0;
+                                let max_bx = (mon_max_x - bar_w - 8.0).max(min_bx);
+                                let raw_bx = if sel.max.x - bar_w >= min_bx {
+                                    sel.max.x - bar_w
+                                } else {
+                                    sel.min.x
+                                };
+                                let bx = raw_bx.clamp(min_bx, max_bx);
+
+                                let min_by = mon_min_y + 8.0;
+                                let max_by = (mon_max_y - bar_h - 8.0).max(min_by);
+                                let by = if sel.max.y + bar_h + 10.0 <= mon_max_y {
                                     sel.max.y + 6.0
-                                } else if sel.min.y - bar_h - 6.0 >= 0.0 {
+                                } else if sel.min.y - bar_h - 6.0 >= min_by {
                                     sel.min.y - bar_h - 6.0
                                 } else {
-                                    (sel.max.y - bar_h - 6.0).max(8.0)
+                                    (sel.max.y - bar_h - 8.0).clamp(min_by, max_by)
                                 };
-                                egui::Area::new(ui.make_persistent_id("winbox_snip_bar"))
+
+                                let mon_rect = Rect::from_min_max(
+                                    Pos2::new(mon_min_x, mon_min_y),
+                                    Pos2::new(mon_max_x, mon_max_y),
+                                );
+                                let area_resp = egui::Area::new(bar_id)
                                     .fixed_pos(Pos2::new(bx, by))
+                                    .constrain_to(mon_rect)
                                     .order(egui::Order::Foreground)
                                     .show(&ctx, |ui| {
                                         egui::Frame::NONE
@@ -4822,13 +5477,23 @@ impl App {
                                                 });
                                             });
                                     });
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(bar_id, area_resp.response.rect.size());
+                                });
                             }
                         }
                     });
             },
         );
 
-        if cancel_snip {
+        if let Some(hex) = copied_color {
+            if snip::copy_text_to_clipboard(&hex) {
+                self.status = format!("已复制颜色 {hex} 到剪贴板");
+            } else {
+                self.status = "复制颜色失败".into();
+            }
+            self.snip_session = None;
+        } else if cancel_snip {
             self.snip_session = None;
         } else if let Some(act) = finish_action {
             self.finalize_snip(main_ctx, act);
@@ -5026,6 +5691,27 @@ fn compact_lunar_month(m: &str) -> &str {
         "十一月" => "冬月",
         "十二月" => "腊月",
         _ => m,
+    }
+}
+
+fn merge_launcher_items(base: &mut Vec<LauncherItemCfg>, extra: Vec<LauncherItemCfg>) {
+    let mut seen: std::collections::HashSet<String> = base
+        .iter()
+        .map(|it| it.path.trim().to_ascii_lowercase())
+        .collect();
+    for it in extra {
+        let key = it.path.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            base.push(it);
+        }
+    }
+}
+
+fn solar_days_in_month(month: u8) -> u8 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
 }
 

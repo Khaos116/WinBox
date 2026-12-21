@@ -19,9 +19,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    IsWindowVisible, PostThreadMessageW, GWL_EXSTYLE, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP, WM_HOTKEY, WM_QUIT, WS_EX_TOOLWINDOW,
+    EnumWindows, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsIconic, IsWindowVisible, PostThreadMessageW, SetCursorPos, GWL_EXSTYLE, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP,
+    WM_HOTKEY, WM_QUIT, WS_EX_TOOLWINDOW,
 };
 
 const CF_DIB: u32 = 8;
@@ -56,7 +57,10 @@ unsafe fn collect_visible_window_rects(
             return 1;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOOLWINDOW) != 0 {
+        if (ex & WS_EX_TOOLWINDOW) != 0
+            && !crate::cal_flyout::is_flyout_hwnd(hwnd as isize)
+            && !crate::birthday::is_popup_hwnd(hwnd as isize)
+        {
             return 1;
         }
         let mut cloaked: u32 = 0;
@@ -248,6 +252,48 @@ pub fn copy_rgba_to_clipboard(w: u32, h: u32, rgba: &[u8]) -> bool {
         }
         EmptyClipboard();
         let set_ok = !SetClipboardData(CF_DIB, hmem as _).is_null();
+        CloseClipboard();
+        if !set_ok {
+            GlobalFree(hmem);
+        }
+        set_ok
+    }
+}
+
+/// 将当前鼠标光标按物理像素微调指定偏移。
+pub fn nudge_cursor(dx: i32, dy: i32) {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            SetCursorPos(pt.x + dx, pt.y + dy);
+        }
+    }
+}
+
+/// 将 UTF-8 文本以 CF_UNICODETEXT 写入系统剪贴板。
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+        GlobalUnlock(hmem);
+
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            GlobalFree(hmem);
+            return false;
+        }
+        EmptyClipboard();
+        let set_ok = !SetClipboardData(CF_UNICODETEXT, hmem as _).is_null();
         CloseClipboard();
         if !set_ok {
             GlobalFree(hmem);

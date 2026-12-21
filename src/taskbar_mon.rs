@@ -49,7 +49,12 @@ static COL_DN: AtomicU32 = AtomicU32::new(0x00EE_D322);
 static MON_HWND: AtomicU64 = AtomicU64::new(0);
 static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
+static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LEFT_COL_W: AtomicU32 = AtomicU32::new(72);
+
+pub fn set_snip_active(active: bool) {
+    SNIP_ACTIVE.store(active, Ordering::Release);
+}
 
 fn to_colorref(c: Color32) -> u32 {
     (c.r() as u32) | ((c.g() as u32) << 8) | ((c.b() as u32) << 16)
@@ -89,7 +94,10 @@ pub fn take_requests() -> (bool, bool, bool) {
 
 /// 在点击任务栏时立即异步置顶，尽量缩短被任务栏压住的瞬间闪烁。
 pub fn raise_async() {
-    if !VISIBLE.load(Ordering::Relaxed) || MENU_OPEN.load(Ordering::Relaxed) {
+    if !VISIBLE.load(Ordering::Relaxed)
+        || MENU_OPEN.load(Ordering::Relaxed)
+        || SNIP_ACTIVE.load(Ordering::Acquire)
+    {
         return;
     }
     let h = MON_HWND.load(Ordering::Acquire) as HWND;
@@ -188,7 +196,10 @@ unsafe extern "system" fn win_event_proc(
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if !VISIBLE.load(Ordering::Relaxed) || MENU_OPEN.load(Ordering::Relaxed) {
+    if !VISIBLE.load(Ordering::Relaxed)
+        || MENU_OPEN.load(Ordering::Relaxed)
+        || SNIP_ACTIVE.load(Ordering::Acquire)
+    {
         return;
     }
     let h = MON_HWND.load(Ordering::Acquire) as HWND;
@@ -281,7 +292,12 @@ unsafe fn sync_position(hwnd: HWND) {
     let h = ((44.0 * scale).round() as i32).min(tray_h - 2).max(28);
     let abs_x = (nr.left - total_w - (8.0 * scale).round() as i32).max(tr.left);
     let abs_y = tr.top + ((tray_h - h) / 2).max(0);
-    SetWindowPos(hwnd, HWND_TOPMOST, abs_x, abs_y, total_w, h, SWP_NOACTIVATE);
+    let z_flags = if SNIP_ACTIVE.load(Ordering::Acquire) {
+        SWP_NOACTIVATE | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+    } else {
+        SWP_NOACTIVATE
+    };
+    SetWindowPos(hwnd, HWND_TOPMOST, abs_x, abs_y, total_w, h, z_flags);
 }
 
 fn now_ms() -> u64 {

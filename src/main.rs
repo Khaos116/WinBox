@@ -3,6 +3,7 @@
 
 mod app;
 mod archive;
+mod birthday;
 mod cal_flyout;
 mod crypto;
 mod ctxmenu;
@@ -19,6 +20,7 @@ mod taskbar_hook;
 mod taskbar_mon;
 mod topmost;
 mod tray;
+mod webdav;
 
 fn show_error_box(msg: &str) {
     let title = sysutil::wide("WinBox");

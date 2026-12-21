@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
 
+use crate::birthday::{self, BirthdayEntry};
 use crate::lunar::{self, DayMark, Holidays};
 use crate::sysutil::wide;
 
@@ -206,6 +207,7 @@ struct TextFormats {
     day: *mut c_void,
     lunar: *mut c_void,
     badge: *mut c_void,
+    bday: *mut c_void,
 }
 
 impl Drop for TextFormats {
@@ -220,6 +222,7 @@ impl Drop for TextFormats {
                 self.day,
                 self.lunar,
                 self.badge,
+                self.bday,
             ] {
                 com_release(p);
             }
@@ -374,6 +377,7 @@ impl D2dContext {
             day: create_text_format(dwrite_factory, 15.5 * scale, true, 2, 2),
             lunar: create_text_format(dwrite_factory, 10.5 * scale, false, 2, 2),
             badge: create_text_format(dwrite_factory, 9.5 * scale, true, 1, 2),
+            bday: create_text_format(dwrite_factory, 12.0 * scale, false, 0, 2),
         };
         Some(Self {
             d2d_factory,
@@ -455,6 +459,89 @@ impl D2dContext {
         ) = vtable_fn(self.rt, 27);
         f(self.rt, w.as_ptr(), w.len() as u32, fmt, &r, self.brush, 0, 0);
     }
+
+    unsafe fn measure_text_width(&self, text: &str, fmt: *mut c_void) -> f32 {
+        if fmt.is_null() || text.is_empty() {
+            return 0.0;
+        }
+        #[repr(C)]
+        struct DwriteTextMetrics {
+            left: f32,
+            top: f32,
+            width: f32,
+            width_including_trailing_whitespace: f32,
+            height: f32,
+            layout_width: f32,
+            layout_height: f32,
+            max_bidi_reordering_depth: u32,
+            line_count: u32,
+        }
+        let create_layout: extern "system" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> i32 = vtable_fn(self.dwrite_factory, 18);
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let mut layout: *mut c_void = null_mut();
+        let hr = create_layout(
+            self.dwrite_factory,
+            w.as_ptr(),
+            w.len() as u32,
+            fmt,
+            10000.0,
+            100.0,
+            &mut layout,
+        );
+        if hr < 0 || layout.is_null() {
+            return 0.0;
+        }
+        let get_metrics: extern "system" fn(*mut c_void, *mut DwriteTextMetrics) -> i32 =
+            vtable_fn(layout, 60);
+        let mut m: DwriteTextMetrics = std::mem::zeroed();
+        let mhr = get_metrics(layout, &mut m);
+        com_release(layout);
+        if mhr >= 0 {
+            m.width_including_trailing_whitespace
+        } else {
+            0.0
+        }
+    }
+
+    unsafe fn draw_rich_right_aligned(
+        &self,
+        segments: &[(String, D2dColorF)],
+        right_x: f32,
+        min_left: f32,
+        top: f32,
+        bottom: f32,
+        fmt: *mut c_void,
+    ) {
+        if segments.is_empty() || fmt.is_null() {
+            return;
+        }
+        let widths: Vec<f32> = segments
+            .iter()
+            .map(|(s, _)| self.measure_text_width(s, fmt))
+            .collect();
+        let total: f32 = widths.iter().sum();
+        let mut x = (right_x - total).max(min_left);
+        for ((text, col), w) in segments.iter().zip(widths.iter()) {
+            let r = D2dRectF {
+                left: x,
+                top,
+                right: (x + *w + 2.0).min(right_x + 2.0),
+                bottom,
+            };
+            if r.right > r.left {
+                self.draw_text(text, r, fmt, *col);
+            }
+            x += *w;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,10 +560,12 @@ struct FlyoutState {
     scale: f32,
     view: NaiveDate,
     selected: NaiveDate,
+    clicked_day: Option<NaiveDate>,
     hover_cell: Option<usize>,
     hover_btn: Option<u8>, // 1=今天, 2=主界面, 3=上月, 4=下月
     tracking_mouse: bool,
     holidays: Arc<Holidays>,
+    birthdays: Arc<Vec<BirthdayEntry>>,
     w: i32,
     h: i32,
     cell_w: i32,
@@ -491,7 +580,7 @@ struct FlyoutState {
 }
 
 impl FlyoutState {
-    fn new(scale: f32, holidays: Arc<Holidays>) -> Self {
+    fn new(scale: f32, holidays: Arc<Holidays>, birthdays: Arc<Vec<BirthdayEntry>>) -> Self {
         let today = Local::now().date_naive();
         let pad = (18.0 * scale).round() as i32;
         let cell_w = (58.0 * scale).round() as i32;
@@ -531,10 +620,12 @@ impl FlyoutState {
             scale,
             view: today,
             selected: today,
+            clicked_day: None,
             hover_cell: None,
             hover_btn: None,
             tracking_mouse: false,
             holidays,
+            birthdays,
             w,
             h,
             cell_w,
@@ -581,6 +672,119 @@ unsafe fn draw_btn(d2d: &D2dContext, r: &RECT, label: &str, hovered: bool, scale
     d2d.fill_rounded_rect(rr, bg);
     d2d.draw_rounded_rect(rr, color_f(0x47, 0x55, 0x69), 1.0);
     d2d.draw_text(label, rf, d2d.formats.btn, color_f(0xe5, 0xe7, 0xeb));
+}
+
+fn build_birthday_segments(st: &FlyoutState, today: NaiveDate) -> Vec<(String, D2dColorF)> {
+    let text_col = color_f(0xcb, 0xd5, 0xe1);
+    let palette = [
+        color_f(0xfb, 0xbf, 0x24), // 琥珀金
+        color_f(0xf4, 0x72, 0xb6), // 樱花粉
+        color_f(0x38, 0xbd, 0xf8), // 天空蓝
+        color_f(0x4a, 0xde, 0x80), // 翠绿
+        color_f(0xa7, 0x8b, 0xfa), // 淡紫
+    ];
+
+    if let Some(d) = st.clicked_day {
+        let on_day = birthday::birthdays_on_date(&st.birthdays, d);
+        if !on_day.is_empty() {
+            let has_solar = on_day.iter().any(|b| !b.is_lunar);
+            let has_lunar = on_day.iter().any(|b| b.is_lunar);
+            let mut segs = Vec::new();
+            match (has_solar, has_lunar) {
+                (false, true) => {
+                    if let Some(l) = lunar::lunar_of(d) {
+                        segs.push((
+                            compact_lunar_month(&l.month).to_string(),
+                            color_f(0x38, 0xbd, 0xf8),
+                        ));
+                        segs.push((l.day, color_f(0x4a, 0xde, 0x80)));
+                    } else {
+                        segs.push((d.month().to_string(), color_f(0x38, 0xbd, 0xf8)));
+                        segs.push(("月".into(), text_col));
+                        segs.push((d.day().to_string(), color_f(0x4a, 0xde, 0x80)));
+                        segs.push(("日".into(), text_col));
+                    }
+                }
+                (true, false) => {
+                    segs.push((d.month().to_string(), color_f(0x38, 0xbd, 0xf8)));
+                    segs.push(("月".into(), text_col));
+                    segs.push((d.day().to_string(), color_f(0x4a, 0xde, 0x80)));
+                    segs.push(("日".into(), text_col));
+                }
+                _ => {
+                    segs.push((d.month().to_string(), color_f(0x38, 0xbd, 0xf8)));
+                    segs.push(("月".into(), text_col));
+                    segs.push((d.day().to_string(), color_f(0x4a, 0xde, 0x80)));
+                    segs.push(("日".into(), text_col));
+                    if let Some(l) = lunar::lunar_of(d) {
+                        segs.push(("/".into(), text_col));
+                        segs.push((
+                            compact_lunar_month(&l.month).to_string(),
+                            color_f(0x38, 0xbd, 0xf8),
+                        ));
+                        segs.push((l.day, color_f(0x4a, 0xde, 0x80)));
+                    }
+                }
+            }
+            segs.push(("是".into(), text_col));
+            for (i, b) in on_day.iter().enumerate() {
+                if i > 0 {
+                    segs.push(("/".into(), text_col));
+                }
+                let col = match i % 3 {
+                    0 => color_f(0xfb, 0xbf, 0x24),
+                    1 => color_f(0xf4, 0x72, 0xb6),
+                    _ => color_f(0xa7, 0x8b, 0xfa),
+                };
+                segs.push((b.name.trim().to_string(), col));
+            }
+            segs.push(("的".into(), text_col));
+            match (has_solar, has_lunar) {
+                (true, false) => segs.push(("公历".into(), color_f(0x2d, 0xd4, 0xbf))),
+                (false, true) => segs.push(("农历".into(), color_f(0xf4, 0x72, 0xb6))),
+                _ => {
+                    segs.push(("公历".into(), color_f(0x2d, 0xd4, 0xbf)));
+                    segs.push(("/".into(), text_col));
+                    segs.push(("农历".into(), color_f(0xf4, 0x72, 0xb6)));
+                }
+            }
+            segs.push(("生日".into(), text_col));
+            return segs;
+        }
+    }
+
+    let upcoming = birthday::upcoming_birthdays(&st.birthdays, today);
+    if upcoming.is_empty() {
+        return Vec::new();
+    }
+    if upcoming.len() == 1 {
+        let u = &upcoming[0];
+        if u.days_left == 0 {
+            return vec![
+                ("今天是".into(), text_col),
+                (u.name.clone(), color_f(0xf4, 0x72, 0xb6)),
+                ("的生日，记得送上祝福".into(), text_col),
+            ];
+        } else {
+            return vec![
+                ("距离".into(), text_col),
+                (u.name.clone(), color_f(0xfb, 0xbf, 0x24)),
+                ("的生日仅剩".into(), text_col),
+                (u.days_left.to_string(), color_f(0x38, 0xbd, 0xf8)),
+                ("天".into(), text_col),
+            ];
+        }
+    }
+
+    let mut segs = vec![("最近".into(), text_col)];
+    for (i, u) in upcoming.iter().enumerate() {
+        if i > 0 {
+            segs.push(("/".into(), text_col));
+        }
+        segs.push((u.name.clone(), palette[i % palette.len()]));
+    }
+    segs.push(("生日".into(), text_col));
+    segs
 }
 
 unsafe fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
@@ -635,6 +839,13 @@ unsafe fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
     let lunar_sub = lunar::lunar_of(today)
         .map(|l| format!(" {}{}", compact_lunar_month(&l.month), l.day))
         .unwrap_or_default();
+    let date_text = format!(
+        "{}年{}月{}日{}",
+        today.year(),
+        today.month(),
+        today.day(),
+        lunar_sub
+    );
     let date_r = D2dRectF {
         left: pad,
         top: pad + 42.0 * sc,
@@ -642,17 +853,26 @@ unsafe fn paint_flyout(hwnd: HWND, st: &mut FlyoutState) {
         bottom: pad + 64.0 * sc,
     };
     d2d.draw_text(
-        &format!(
-            "{}年{}月{}日{}",
-            today.year(),
-            today.month(),
-            today.day(),
-            lunar_sub
-        ),
+        &date_text,
         date_r,
         d2d.formats.sub,
         color_f(0x9c, 0xa3, 0xaf),
     );
+
+    // 生日提示：位于「今天/主界面」按钮下方，日期和农历右侧，与主界面按钮右对齐
+    let bday_segments = build_birthday_segments(st, today);
+    if !bday_segments.is_empty() {
+        let date_w = d2d.measure_text_width(&date_text, d2d.formats.sub);
+        let min_left = pad + date_w + 8.0 * sc;
+        d2d.draw_rich_right_aligned(
+            &bday_segments,
+            st.btn_main.right as f32,
+            min_left,
+            pad + 42.0 * sc,
+            pad + 64.0 * sc,
+            d2d.formats.bday,
+        );
+    }
 
     // 分割线
     let div_y = (pad + 72.0 * sc).round();
@@ -908,6 +1128,7 @@ unsafe extern "system" fn wnd_proc(
                     let t = Local::now().date_naive();
                     st.view = t;
                     st.selected = t;
+                    st.clicked_day = None;
                     InvalidateRect(hwnd, null(), 0);
                 } else if pt_in_rect(&st.btn_main, x, y) {
                     SHOW_MAIN_REQ.store(true, Ordering::Release);
@@ -929,6 +1150,7 @@ unsafe extern "system" fn wnd_proc(
                     let lead = first.weekday().num_days_from_monday() as i64;
                     let d = first - chrono::Duration::days(lead) + chrono::Duration::days(row * 7 + col);
                     st.selected = d;
+                    st.clicked_day = Some(d);
                     if d.month() != st.view.month() {
                         st.view = d;
                     }
@@ -1008,6 +1230,11 @@ pub fn is_open() -> bool {
     h != 0 && unsafe { IsWindow(h as HWND) != 0 }
 }
 
+pub fn is_flyout_hwnd(hwnd: isize) -> bool {
+    let h = FLYOUT_HWND.load(Ordering::Acquire);
+    h != 0 && h == hwnd
+}
+
 pub fn close() {
     let h = FLYOUT_HWND.load(Ordering::Acquire);
     if h != 0 {
@@ -1021,7 +1248,7 @@ pub fn take_show_main_request() -> bool {
     SHOW_MAIN_REQ.swap(false, Ordering::AcqRel)
 }
 
-pub fn toggle(holidays: Arc<Holidays>) {
+pub fn toggle(holidays: Arc<Holidays>, birthdays: Arc<Vec<BirthdayEntry>>) {
     if is_open() {
         close();
         return;
@@ -1040,7 +1267,7 @@ pub fn toggle(holidays: Arc<Holidays>) {
         };
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
 
-        let state = Box::new(FlyoutState::new(scale, holidays));
+        let state = Box::new(FlyoutState::new(scale, holidays, birthdays));
         let w = state.w;
         let h = state.h;
 
